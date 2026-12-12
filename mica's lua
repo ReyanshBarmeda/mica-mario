@@ -1,0 +1,347 @@
+-- Mario Evolve: learns Super Mario Bros. (NES) in BizHawk
+-- by Reyansh Barmeda
+-- Inspired by MarI/O by SethBling.
+--
+-- How it works:
+--   * Mario "looks" ahead with a few sensors (walls, pits, enemies, speed).
+--   * A small fixed neural network turns those numbers into button presses.
+--   * 60 networks take turns. The best 10 survive, the rest are their
+--     mutated children.
+
+local STATE_FILE = "SMB1-1.state"       -- savestate at the start of the level
+local SAVE_FILE  = "mario_evolve_save.txt"
+
+local SENSORS, HIDDEN, ACTIONS = 22, 10, 3
+local WEIGHTS = (SENSORS+1)*HIDDEN + (HIDDEN+1)*ACTIONS
+
+local PLAYERS, SURVIVORS = 60, 10
+local THINK_EVERY = 4                   -- frames between decisions
+local PATIENCE = 180                    -- frames allowed without progress
+local HISTORY_FILE = "mario_evolve_history.csv"
+
+---------------------------------------------------------------- reading the game
+local function byte(a) return memory.readbyte(a) end
+
+local function signed(a)
+        local v = byte(a)
+        if v > 127 then return v - 256 end
+        return v
+end
+
+local function marioX() return byte(0x6D)*256 + byte(0x86) end
+local function marioY() return byte(0x03B8) end
+local function onGround() return byte(0x1D) == 0 end
+
+-- is there a block at this level x, in this row (0 = top, 12 = bottom)?
+local function solid(x, row)
+        if row < 0 or row > 12 then return false end
+        local page = math.floor(x/256) % 2
+        local column = math.floor((x % 256)/16)
+        return byte(0x500 + page*208 + row*16 + column) ~= 0
+end
+
+local function enemiesAhead(x)
+        local found = {}
+        for slot=0,4 do
+                if byte(0x0F+slot) ~= 0 then
+                        local dx = byte(0x6E+slot)*256 + byte(0x87+slot) - x
+                        if dx > -24 and dx < 160 then
+                                found[#found+1] = {dx=dx, dy=byte(0xCF+slot) - marioY()}
+                        end
+                end
+        end
+        table.sort(found, function(a,b) return a.dx < b.dx end)
+        return found
+end
+
+local function look()
+        local s = {}
+        local x = marioX()
+        local feet = math.floor(marioY()/16)    -- row of the ground under Mario
+
+        -- six columns ahead: how tall is the wall, and is it a pit?
+        for step=1,6 do
+                local px = x + step*16 + 8
+                local wall, pit = 0, 1
+                for up=1,4 do
+                        if solid(px, feet-up) then wall = up/4 end
+                end
+                for row=math.max(feet,0),12 do
+                        if solid(px, row) then pit = 0 end
+                end
+                s[#s+1] = wall
+                s[#s+1] = pit
+        end
+
+        -- the two closest enemies
+        local enemies = enemiesAhead(x)
+        for i=1,2 do
+                local e = enemies[i]
+                s[#s+1] = e and 1 or 0
+                s[#s+1] = e and e.dx/160 or 1
+                s[#s+1] = e and e.dy/64 or 0
+        end
+
+        -- Mario himself
+        s[#s+1] = signed(0x57)/40               -- forward speed
+        s[#s+1] = signed(0x9F)/5                -- up/down speed
+        s[#s+1] = onGround() and 1 or 0
+        s[#s+1] = (x % 16)/16                   -- position inside the tile
+        return s
+end
+
+---------------------------------------------------------------- the brain
+local function think(w, inputs)
+        local k = 0
+        local function layer(values, size)
+                local out = {}
+                for n=1,size do
+                        k = k + 1
+                        local sum = w[k]                -- bias
+                        for i=1,#values do
+                                k = k + 1
+                                sum = sum + w[k]*values[i]
+                        end
+                        out[n] = math.tanh and math.tanh(sum) or (2/(1+math.exp(-2*sum)) - 1)
+                end
+                return out
+        end
+        local hidden = layer(inputs, HIDDEN)
+        return layer(hidden, ACTIONS), hidden
+end
+
+---------------------------------------------------------------- evolution
+local function bell()                           -- random number, mostly near 0
+        return math.sqrt(-2*math.log(1 - math.random())) * math.cos(2*math.pi*math.random())
+end
+
+local function randomPlayer()
+        local w = {}
+        for i=1,WEIGHTS do w[i] = bell()*0.5 end
+        return {w=w, score=0}
+end
+
+local function child(mum, dad, strength)
+        local w = {}
+        for i=1,WEIGHTS do
+                local parent = (math.random() < 0.5) and mum or dad
+                w[i] = parent.w[i]
+                if math.random() < 0.1 then
+                        w[i] = w[i] + bell()*strength
+                end
+        end
+        return {w=w, score=0}
+end
+
+local players = {}
+local generation, best, stuck = 1, 0, 0
+
+local function nextGeneration()
+        table.sort(players, function(a,b) return a.score > b.score end)
+
+        if players[1].score > best then
+                best, stuck = players[1].score, 0
+        else
+                stuck = stuck + 1
+        end
+        -- try bigger changes when progress stops
+        local strength = math.min(0.3 + stuck*0.05, 1.0)
+
+        local new = {}
+        -- one line per generation, so you can graph the learning later
+        local total = 0
+        for _,p in ipairs(players) do total = total + p.score end
+        local h = io.open(HISTORY_FILE, "a")
+        h:write(generation, ",", players[1].score, ",", math.floor(total/#players), "\n")
+        h:close()
+
+        for i=1,SURVIVORS do new[i] = players[i] end
+        while #new < PLAYERS do
+                new[#new+1] = child(players[math.random(SURVIVORS)], players[math.random(SURVIVORS)], strength)
+        end
+        players = new
+        generation = generation + 1
+end
+
+---------------------------------------------------------------- save and load
+local function save(name)
+        local f = io.open(name or SAVE_FILE, "w")
+        f:write(generation, " ", best, " ", stuck, "\n")
+        for _,p in ipairs(players) do
+                f:write(table.concat(p.w, " "), "\n")
+        end
+        f:close()
+end
+
+local function load()
+        local f = io.open(SAVE_FILE, "r")
+        if not f then return false end
+        generation, best, stuck = f:read("*number", "*number", "*number")
+        for n=1,PLAYERS do
+                local w = {}
+                for i=1,WEIGHTS do w[i] = f:read("*number") end
+                players[n] = {w=w, score=0}
+        end
+        f:close()
+        return true
+end
+
+---------------------------------------------------------------- control panel
+local command = nil                     -- set by a button, handled by the main loop
+
+local panel = forms.newform(220, 250, "Mario Evolve")
+local showBrain = forms.checkbox(panel, "Show brain", 10, 10)
+local status = forms.label(panel, "Training", 10, 40, 190, 20)
+
+local function button(text, name, y)
+        forms.button(panel, text, function() command = name end, 10, y, 180, 25)
+end
+button("Watch best player", "watch", 65)
+button("Save now", "save", 95)
+button("Load save", "load", 125)
+button("Start over (keeps a backup)", "restart", 155)
+
+event.onexit(function() forms.destroy(panel) end)
+
+---------------------------------------------------------------- drawing
+local OUTPUT_NAMES = { "Run/back", "Jump", "Sprint" }
+
+local function shade(v)                 -- green = positive, red = negative
+        local level = math.floor(math.min(math.abs(v), 1)*200) + 55
+        if v >= 0 then return 0xFF000000 + level*0x100 end
+        return 0xFF000000 + level*0x10000
+end
+
+local function node(x, y, v)
+        gui.drawBox(x-1, y-1, x+1, y+1, shade(v), shade(v))
+end
+
+local function links(w, offset, fromX, fromY, fromGap, fromCount, toX, toY, toGap, toCount)
+        for n=1,toCount do
+                local base = offset + (n-1)*(fromCount+1) + 1   -- +1 skips the bias
+                for i=1,fromCount do
+                        local weight = w[base+i]
+                        if math.abs(weight) > 1 then            -- only strong links
+                                local color = 0x60000000 + (weight > 0 and 0x00FF00 or 0xFF0000)
+                                gui.drawLine(fromX, fromY+i*fromGap, toX, toY+n*toGap, color)
+                        end
+                end
+        end
+end
+
+local function drawBrain(w, inputs, hidden, out)
+        gui.drawBox(4, 38, 176, 134, 0xFF000000, 0xC0000000)
+        links(w, 0, 12, 40, 4, SENSORS, 70, 46, 8, HIDDEN)
+        links(w, (SENSORS+1)*HIDDEN, 70, 46, 8, HIDDEN, 120, 56, 20, ACTIONS)
+        for i=1,SENSORS do node(12, 40+i*4, inputs[i]) end
+        for i=1,HIDDEN do node(70, 46+i*8, hidden[i]) end
+        for i=1,ACTIONS do
+                node(120, 56+i*20, out[i])
+                gui.drawText(124, 49+i*20, OUTPUT_NAMES[i], shade(out[i]), nil, 9)
+        end
+end
+
+---------------------------------------------------------------- playing
+local function play(player, watching)
+        savestate.load(STATE_FILE)
+        local farthest = marioX()
+        local start = farthest
+        local frames, waited = 0, 0
+        local pad = {}
+        local inputs, hidden, out
+
+        while true do
+                if command then return nil end          -- a button was pressed
+
+                if frames % THINK_EVERY == 0 then
+                        inputs = look()
+                        out, hidden = think(player.w, inputs)
+                        local jump = out[2] > 0
+                        -- the game needs A released before Mario can jump again
+                        if jump and pad["P1 A"] and onGround() then jump = false end
+                        pad = {
+                                ["P1 Right"] = out[1] > -0.3,
+                                ["P1 Left"]  = out[1] <= -0.3,
+                                ["P1 A"]     = jump,
+                                ["P1 B"]     = out[3] > 0,
+                        }
+                end
+                joypad.set(pad)
+
+                if forms.ischecked(showBrain) then
+                        drawBrain(player.w, inputs, hidden, out)
+                end
+                gui.drawText(0, 8, "Gen " .. generation .. "  best " .. math.floor(best))
+                gui.drawText(0, 22, (watching and "Watching  " or "") .. "Distance " .. (farthest - start))
+                emu.frameadvance()
+                frames = frames + 1
+                waited = waited + 1
+
+                local x = marioX()
+                if x > farthest then farthest, waited = x, 0 end
+
+                local finished = byte(0x1D) == 3                -- on the flagpole
+                local dead = byte(0x0E) == 0x0B or byte(0x0E) == 0x06 or byte(0xB5) > 1
+                if finished or dead or waited > PATIENCE then
+                        local score = farthest - start
+                        if finished then score = score + 5000 - frames end
+                        return score
+                end
+        end
+end
+
+---------------------------------------------------------------- start
+math.randomseed(os.time())
+
+local function newPlayers()
+        players = {}
+        for i=1,PLAYERS do players[i] = randomPlayer() end
+        generation, best, stuck = 1, 0, 0
+end
+
+if not load() then newPlayers() end
+
+local current = 1
+
+local function handle(name)
+        if name == "watch" then
+                forms.settext(status, "Watching best player")
+                play(players[1], true)
+        elseif name == "save" then
+                save()
+                forms.settext(status, "Saved")
+        elseif name == "load" then
+                if load() then
+                        current = 1
+                        forms.settext(status, "Loaded")
+                else
+                        forms.settext(status, "No save file yet")
+                end
+        elseif name == "restart" then
+                save("mario_evolve_backup_" .. os.time() .. ".txt")
+                newPlayers()
+                current = 1
+                forms.settext(status, "Started over")
+        end
+end
+
+while true do
+        if command then
+                local name = command
+                command = nil
+                handle(name)
+        else
+                local player = players[current]
+                local score = play(player)
+                if score then                           -- nil means interrupted
+                        player.score = score
+                        console.writeline("Gen " .. generation .. " player " .. current .. " score " .. score)
+                        current = current + 1
+                        if current > PLAYERS then
+                                nextGeneration()
+                                save()
+                                current = 1
+                        end
+                end
+        end
+end
